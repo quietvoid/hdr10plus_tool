@@ -17,19 +17,16 @@ use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, MetadataJsonRoot};
 
 use crate::commands::InjectArgs;
 use crate::core::av1_parser::{
-    IvfFrameHeader, Obu, OBU_TEMPORAL_DELIMITER, is_hdr10plus_obu,
-    read_ivf_frame_header, read_obus_from_ivf_frame, try_read_ivf_file_header,
-    write_ivf_frame_header,
+    BitstreamCodec, IvfFrameHeader, OBU_TEMPORAL_DELIMITER, Obu, detect_codec, is_hdr10plus_obu,
+    is_stdin, metadata_insert_index, read_ivf_frame_header, read_obus_from_ivf_frame,
+    try_read_ivf_file_header, write_ivf_frame_header,
 };
 use crate::core::{initialize_progress_bar, st2094_40_sei_msg};
 
 use super::{CliOptions, input_from_either};
 
 fn is_av1_input(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("av1") | Some("ivf")
-    )
+    !is_stdin(path) && detect_codec(path) == BitstreamCodec::Av1
 }
 
 pub struct Injector {
@@ -223,20 +220,20 @@ impl Injector {
             let mut warned_existing = false;
             let mut warned_mismatch = false;
 
-            let mut current_td: Option<Obu> = None;
-            let mut pending: Vec<Obu> = Vec::new();
+            // OBUs of the temporal unit currently being read, delimiter included
+            let mut tu: Vec<Obu> = Vec::new();
 
             loop {
                 let obu_opt = Obu::read_from(&mut reader)?;
                 let is_eof = obu_opt.is_none();
-                let is_td = obu_opt
+                let starts_new_tu = obu_opt
                     .as_ref()
                     .map(|o| o.obu_type == OBU_TEMPORAL_DELIMITER)
                     .unwrap_or(false);
 
-                if (is_eof || is_td) && current_td.is_some() {
+                if (is_eof || starts_new_tu) && !tu.is_empty() {
                     if !warned_existing
-                        && pending
+                        && tu
                             .iter()
                             .any(|o| is_hdr10plus_obu(o, cli_options.validate))
                     {
@@ -269,30 +266,19 @@ impl Injector {
                         }
                     };
 
-                    let td = current_td.take().unwrap();
-                    writer.write_all(&td.raw_bytes)?;
-                    writer.write_all(&encoded)?;
-                    for obu in pending.drain(..) {
-                        if !is_hdr10plus_obu(&obu, cli_options.validate) {
-                            writer.write_all(&obu.raw_bytes)?;
-                        }
-                    }
+                    writer.write_all(&Self::build_av1_output_frame(
+                        &tu,
+                        &encoded,
+                        cli_options.validate,
+                    ))?;
+                    tu.clear();
 
                     tu_index += 1;
                 }
 
                 match obu_opt {
                     None => break,
-                    Some(obu) => {
-                        if obu.obu_type == OBU_TEMPORAL_DELIMITER {
-                            current_td = Some(obu);
-                            pending.clear();
-                        } else if current_td.is_some() {
-                            pending.push(obu);
-                        } else {
-                            writer.write_all(&obu.raw_bytes)?;
-                        }
-                    }
+                    Some(obu) => tu.push(obu),
                 }
             }
 
@@ -309,20 +295,16 @@ impl Injector {
         Ok(())
     }
 
+    /// Build the output byte buffer for one temporal unit: inject the HDR10+
+    /// metadata OBU immediately before the first frame OBU and strip any
+    /// metadata that was already there.
     fn build_av1_output_frame(obus: &[Obu], encoded: &[u8], validate: bool) -> Vec<u8> {
+        let insert_at = metadata_insert_index(obus);
         let mut out = Vec::new();
-        let mut injected = false;
-
-        let insert_after_td = obus
-            .iter()
-            .position(|o| o.obu_type == OBU_TEMPORAL_DELIMITER)
-            .map(|i| i + 1)
-            .unwrap_or(0);
 
         for (i, obu) in obus.iter().enumerate() {
-            if !injected && i == insert_after_td {
+            if i == insert_at {
                 out.extend_from_slice(encoded);
-                injected = true;
             }
             if is_hdr10plus_obu(obu, validate) {
                 continue;
@@ -330,7 +312,8 @@ impl Injector {
             out.extend_from_slice(&obu.raw_bytes);
         }
 
-        if !injected {
+        // No frame OBU in this temporal unit — append at the end
+        if insert_at >= obus.len() {
             out.extend_from_slice(encoded);
         }
 

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -12,17 +12,10 @@ use hevc_parser::io::{IoFormat, IoProcessor};
 
 use super::{CliOptions, RemoveArgs, input_from_either};
 use crate::core::av1_parser::{
-    Obu, is_hdr10plus_obu, read_ivf_frame_header, read_obus_from_ivf_frame,
-    try_read_ivf_file_header, write_ivf_frame_header,
+    BitstreamCodec, Obu, is_hdr10plus_obu, open_input, read_ivf_frame_header,
+    read_obus_from_ivf_frame, try_read_ivf_file_header, write_ivf_frame_header,
 };
 use crate::core::{initialize_progress_bar, prefix_sei_removed_hdr10plus_nalu};
-
-fn is_av1_input(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("av1") | Some("ivf")
-    )
-}
 
 pub struct Remover {
     input: PathBuf,
@@ -39,50 +32,53 @@ impl Remover {
         } = args;
         let input = input_from_either("remove", input, input_pos)?;
 
-        if is_av1_input(&input) {
-            Self::remove_sei_av1(input, output, options)
-        } else {
-            let format = hevc_parser::io::format_from_path(&input)?;
+        let (codec, mut reader) = open_input(&input)?;
 
-            if format == IoFormat::Matroska {
-                bail!("Remover: Matroska format unsupported");
-            }
-
-            let hevc_out = match output {
-                Some(path) => path,
-                None => PathBuf::from("hdr10plus_removed_output.hevc"),
-            };
-
-            let pb = initialize_progress_bar(&format, &input)?;
-
-            let mut remover = Remover {
-                input,
-                progress_bar: pb,
-                writer: BufWriter::with_capacity(
-                    100_000,
-                    File::create(hevc_out).expect("Can't create file"),
-                ),
-            };
-
-            remover.process_input(&format)
+        if let BitstreamCodec::Av1 = codec {
+            return Self::remove_sei_av1(&input, &mut reader, output, options);
         }
+
+        let format = hevc_parser::io::format_from_path(&input)?;
+
+        if format == IoFormat::Matroska {
+            bail!("Remover: Matroska format unsupported");
+        }
+
+        let hevc_out = match output {
+            Some(path) => path,
+            None => PathBuf::from("hdr10plus_removed_output.hevc"),
+        };
+
+        let pb = initialize_progress_bar(&format, &input)?;
+
+        let mut remover = Remover {
+            input,
+            progress_bar: pb,
+            writer: BufWriter::with_capacity(
+                100_000,
+                File::create(hevc_out).expect("Can't create file"),
+            ),
+        };
+
+        remover.process_input(&format, &mut reader)
     }
 
     fn remove_sei_av1(
-        input: PathBuf,
+        input: &Path,
+        reader: &mut dyn BufRead,
         output: Option<PathBuf>,
         options: CliOptions,
     ) -> Result<()> {
         let out_path = output.unwrap_or_else(|| PathBuf::from("hdr10plus_removed_output.av1"));
 
-        let file = File::open(&input)?;
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut reader = BufReader::with_capacity(100_000, file);
+        // Sized handle over the trait object, so the generic readers accept it
+        let mut reader = reader;
+        let file_len = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
 
         let out_file = File::create(&out_path).expect("Can't create output file");
         let mut writer = BufWriter::with_capacity(100_000, out_file);
 
-        let pb = initialize_progress_bar(&IoFormat::Raw, &input)?;
+        let pb = initialize_progress_bar(&IoFormat::Raw, input)?;
         let mut bytes_read = 0u64;
 
         if let Some(ivf_header) = try_read_ivf_file_header(&mut reader)? {
@@ -134,7 +130,10 @@ impl Remover {
         Ok(())
     }
 
-    pub fn process_input(&mut self, format: &IoFormat) -> Result<()> {
+    /// Parse the already opened elementary stream. The codec had to be sniffed
+    /// from the leading bytes, which for stdin cannot be pushed back, so the
+    /// reader that holds them is handed through instead of reopening the input.
+    pub fn process_input(&mut self, format: &IoFormat, reader: &mut dyn BufRead) -> Result<()> {
         let chunk_size = 100_000;
 
         let processor_opts = HevcProcessorOpts {
@@ -143,15 +142,7 @@ impl Remover {
         };
         let mut processor = HevcProcessor::new(format.clone(), processor_opts, chunk_size);
 
-        let stdin = std::io::stdin();
-        let mut reader = Box::new(stdin.lock()) as Box<dyn BufRead>;
-
-        if let IoFormat::Raw = format {
-            let file = File::open(&self.input)?;
-            reader = Box::new(BufReader::with_capacity(100_000, file));
-        }
-
-        processor.process_io(&mut reader, self)
+        processor.process_io(reader, self)
     }
 }
 
