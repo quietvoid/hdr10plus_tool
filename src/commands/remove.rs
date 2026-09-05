@@ -12,8 +12,9 @@ use hevc_parser::io::{IoFormat, IoProcessor};
 
 use super::{CliOptions, RemoveArgs, input_from_either};
 use crate::core::av1_parser::{
-    BitstreamCodec, Obu, is_hdr10plus_obu, open_input, read_ivf_frame_header,
-    read_obus_from_ivf_frame, try_read_ivf_file_header, write_ivf_frame_header,
+    BitstreamCodec, MatroskaAv1Reader, Obu, is_hdr10plus_obu, matroska_video_codec, open_input,
+    read_ivf_frame_header, read_obus_from_ivf_frame, try_read_ivf_file_header,
+    write_ivf_frame_header,
 };
 use crate::core::{initialize_progress_bar, prefix_sei_removed_hdr10plus_nalu};
 
@@ -31,6 +32,11 @@ impl Remover {
             output,
         } = args;
         let input = input_from_either("remove", input, input_pos)?;
+
+        // Matroska needs the container reader rather than an elementary stream
+        if matroska_video_codec(&input) == Some(BitstreamCodec::Av1) {
+            return Self::remove_sei_av1_matroska(&input, output, options);
+        }
 
         let (codec, mut reader) = open_input(&input)?;
 
@@ -61,6 +67,31 @@ impl Remover {
         };
 
         remover.process_input(&format, &mut reader)
+    }
+
+    /// Strip the HDR10+ metadata OBUs out of a Matroska AV1 track and write
+    /// the result as a raw AV1 stream.
+    fn remove_sei_av1_matroska(
+        input: &Path,
+        output: Option<PathBuf>,
+        options: CliOptions,
+    ) -> Result<()> {
+        let out_path = output.unwrap_or_else(|| PathBuf::from("hdr10plus_removed_output.av1"));
+
+        let mut mkv = MatroskaAv1Reader::open(input)?;
+        let mut writer = BufWriter::with_capacity(
+            100_000,
+            File::create(&out_path).expect("Can't create output file"),
+        );
+
+        while let Some(obus) = mkv.next_temporal_unit()? {
+            for obu in obus.iter().filter(|o| !is_hdr10plus_obu(o, options.validate)) {
+                writer.write_all(&obu.raw_bytes)?;
+            }
+        }
+
+        writer.flush()?;
+        Ok(())
     }
 
     fn remove_sei_av1(

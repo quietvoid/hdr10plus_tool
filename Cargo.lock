@@ -130,6 +130,7 @@ name = "av1_parser"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "matroska-demuxer",
 ]
 
 [[package]]

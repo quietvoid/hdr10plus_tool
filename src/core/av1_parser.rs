@@ -1,9 +1,10 @@
 // Re-export generic types/functions from the crate
 #[allow(unused_imports)]
 pub use av1_parser::{
-    BitstreamCodec, IvfFrameHeader, OBU_METADATA, OBU_TEMPORAL_DELIMITER, Obu, decode_leb128,
-    detect_codec, is_stdin, metadata_insert_index, open_input, read_ivf_frame_header,
-    read_obus_from_ivf_frame, sniff_codec, try_read_ivf_file_header, write_ivf_frame_header,
+    BitstreamCodec, IvfFrameHeader, MatroskaAv1Reader, OBU_METADATA, OBU_TEMPORAL_DELIMITER, Obu,
+    decode_leb128, detect_codec, is_stdin, matroska_video_codec, metadata_insert_index, open_input,
+    read_ivf_frame_header, read_obus_from_ivf_frame, sniff_codec, try_read_ivf_file_header,
+    write_ivf_frame_header,
 };
 
 // ---------------------------------------------------------------------------

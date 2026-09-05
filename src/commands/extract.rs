@@ -9,12 +9,24 @@ use hdr10plus::metadata_json::generate_json;
 use super::{CliOptions, ExtractArgs, input_from_either};
 use crate::core::ParserError;
 use crate::core::av1_parser::{
-    BitstreamCodec, OBU_METADATA, OBU_TEMPORAL_DELIMITER, Obu, extract_hdr10plus_t35_bytes,
-    open_input, read_ivf_frame_header, read_obus_from_ivf_frame, try_read_ivf_file_header,
+    BitstreamCodec, MatroskaAv1Reader, OBU_METADATA, OBU_TEMPORAL_DELIMITER, Obu,
+    extract_hdr10plus_t35_bytes, matroska_video_codec, open_input, read_ivf_frame_header,
+    read_obus_from_ivf_frame, try_read_ivf_file_header,
 };
 use crate::core::initialize_progress_bar;
 use hevc_parser::io::IoFormat;
 use crate::core::parser::{Parser, ParserOptions, TOOL_NAME, TOOL_VERSION};
+
+/// Append the HDR10+ T.35 payloads carried by one temporal unit.
+fn collect_hdr10plus(obus: &[Obu], validate: bool, t35_frames: &mut Vec<Vec<u8>>) {
+    for obu in obus {
+        if obu.obu_type == OBU_METADATA {
+            if let Some(t35) = extract_hdr10plus_t35_bytes(&obu.payload, validate) {
+                t35_frames.push(t35);
+            }
+        }
+    }
+}
 
 pub struct Extractor {}
 
@@ -28,6 +40,26 @@ impl Extractor {
             limit,
         } = args;
         let input = input_from_either("extract", input, input_pos)?;
+
+        // Matroska needs the container reader rather than an elementary stream
+        if matroska_video_codec(&input) == Some(BitstreamCodec::Av1) {
+            let mut mkv = MatroskaAv1Reader::open(&input)?;
+
+            let mut t35_frames: Vec<Vec<u8>> = Vec::new();
+            let mut tu_count = 0u64;
+
+            while let Some(obus) = mkv.next_temporal_unit()? {
+                if limit.is_some_and(|l| tu_count >= l) {
+                    break;
+                }
+
+                collect_hdr10plus(&obus, options.validate, &mut t35_frames);
+
+                tu_count += 1;
+            }
+
+            return Self::write_json_av1(t35_frames, output, options);
+        }
 
         let (codec, mut reader) = open_input(&input)?;
 
@@ -70,16 +102,6 @@ impl Extractor {
         let mut t35_frames: Vec<Vec<u8>> = Vec::new();
         let mut tu_count = 0u64;
 
-        let mut collect = |obus: &[Obu]| {
-            for obu in obus {
-                if obu.obu_type == OBU_METADATA {
-                    if let Some(t35) = extract_hdr10plus_t35_bytes(&obu.payload, options.validate) {
-                        t35_frames.push(t35);
-                    }
-                }
-            }
-        };
-
         if try_read_ivf_file_header(&mut reader)?.is_some() {
             // IVF container: one temporal unit per IVF frame
             while let Some(fh) = read_ivf_frame_header(&mut reader)? {
@@ -90,7 +112,11 @@ impl Extractor {
                 let mut frame_data = vec![0u8; fh.frame_size as usize];
                 reader.read_exact(&mut frame_data)?;
 
-                collect(&read_obus_from_ivf_frame(frame_data)?);
+                collect_hdr10plus(
+                    &read_obus_from_ivf_frame(frame_data)?,
+                    options.validate,
+                    &mut t35_frames,
+                );
 
                 tu_count += 1;
             }
@@ -105,7 +131,7 @@ impl Extractor {
                     .is_some_and(|o| o.obu_type == OBU_TEMPORAL_DELIMITER);
 
                 if (obu.is_none() || starts_new_tu) && !tu.is_empty() {
-                    collect(&tu);
+                    collect_hdr10plus(&tu, options.validate, &mut t35_frames);
                     tu.clear();
 
                     tu_count += 1;
@@ -122,6 +148,15 @@ impl Extractor {
             }
         }
 
+        Self::write_json_av1(t35_frames, output, options)
+    }
+
+    /// Turn the collected T.35 payloads into the JSON file.
+    fn write_json_av1(
+        t35_frames: Vec<Vec<u8>>,
+        output: Option<std::path::PathBuf>,
+        options: CliOptions,
+    ) -> Result<()> {
         if t35_frames.is_empty() {
             bail!(ParserError::NoMetadataFound);
         }
