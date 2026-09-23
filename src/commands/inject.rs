@@ -116,7 +116,7 @@ impl Injector {
                 injector.process_input()?;
                 injector.interleave_hdr10plus_nals()
             } else {
-                bail!("Injector: Must be a raw HEVC bitstream file")
+                bail!("Injector: Must be a raw HEVC or AV1 bitstream file (.hevc, .h265, .av1, .obu, .ivf); Matroska and piped input are not supported for injection")
             }
         }
     }

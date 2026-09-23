@@ -104,12 +104,18 @@ impl Remover {
 
         // Sized handle over the trait object, so the generic readers accept it
         let mut reader = reader;
-        let file_len = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
 
         let out_file = File::create(&out_path).expect("Can't create output file");
         let mut writer = BufWriter::with_capacity(100_000, out_file);
 
-        let pb = initialize_progress_bar(&IoFormat::Raw, input)?;
+        // A pipe has no length to show progress against, and no file to open
+        // for it; the HEVC path makes the same distinction.
+        let format = if input == Path::new("-") {
+            IoFormat::RawStdin
+        } else {
+            IoFormat::Raw
+        };
+        let pb = initialize_progress_bar(&format, input)?;
         let mut bytes_read = 0u64;
 
         if let Some(ivf_header) = try_read_ivf_file_header(&mut reader)? {
@@ -122,7 +128,7 @@ impl Remover {
                     None => break,
                 };
                 bytes_read += 12;
-                pb.set_position(bytes_read * 100 / file_len.max(1));
+                pb.set_position(bytes_read / 100_000_000);
 
                 let mut frame_data = vec![0u8; fh.frame_size as usize];
                 reader.read_exact(&mut frame_data)?;
@@ -144,7 +150,7 @@ impl Remover {
                 match Obu::read_from(&mut reader) {
                     Ok(Some(obu)) => {
                         bytes_read += obu.raw_bytes.len() as u64;
-                        pb.set_position(bytes_read * 100 / file_len.max(1));
+                        pb.set_position(bytes_read / 100_000_000);
 
                         if !is_hdr10plus_obu(&obu, options.validate) {
                             writer.write_all(&obu.raw_bytes)?;
