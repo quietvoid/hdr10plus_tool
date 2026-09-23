@@ -17,19 +17,16 @@ use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, MetadataJsonRoot};
 
 use crate::commands::InjectArgs;
 use crate::core::av1_parser::{
-    IvfFrameHeader, Obu, OBU_TEMPORAL_DELIMITER, is_hdr10plus_obu,
-    read_ivf_frame_header, read_obus_from_ivf_frame, try_read_ivf_file_header,
-    write_ivf_frame_header,
+    BitstreamCodec, IvfFrameHeader, OBU_TEMPORAL_DELIMITER, Obu, detect_codec, is_hdr10plus_obu,
+    is_stdin, metadata_insert_index, read_ivf_frame_header, read_obus_from_ivf_frame,
+    try_read_ivf_file_header, write_ivf_frame_header,
 };
 use crate::core::{initialize_progress_bar, st2094_40_sei_msg};
 
 use super::{CliOptions, input_from_either};
 
 fn is_av1_input(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("av1") | Some("ivf")
-    )
+    !is_stdin(path) && detect_codec(path) == BitstreamCodec::Av1
 }
 
 pub struct Injector {
@@ -48,7 +45,6 @@ pub struct Injector {
     mismatched_length: bool,
 
     frame_buffer: FrameBuffer,
-    last_metadata_written: Option<NalBuffer>,
 }
 
 impl Injector {
@@ -91,7 +87,6 @@ impl Injector {
                 frame_number: 0,
                 nals: Vec::with_capacity(16),
             },
-            last_metadata_written: None,
         };
 
         println!("Parsing JSON file...");
@@ -121,7 +116,7 @@ impl Injector {
                 injector.process_input()?;
                 injector.interleave_hdr10plus_nals()
             } else {
-                bail!("Injector: Must be a raw HEVC bitstream file")
+                bail!("Injector: Must be a raw HEVC or AV1 bitstream file (.hevc, .h265, .av1, .obu, .ivf); Matroska and piped input are not supported for injection")
             }
         }
     }
@@ -225,20 +220,20 @@ impl Injector {
             let mut warned_existing = false;
             let mut warned_mismatch = false;
 
-            let mut current_td: Option<Obu> = None;
-            let mut pending: Vec<Obu> = Vec::new();
+            // OBUs of the temporal unit currently being read, delimiter included
+            let mut tu: Vec<Obu> = Vec::new();
 
             loop {
                 let obu_opt = Obu::read_from(&mut reader)?;
                 let is_eof = obu_opt.is_none();
-                let is_td = obu_opt
+                let starts_new_tu = obu_opt
                     .as_ref()
                     .map(|o| o.obu_type == OBU_TEMPORAL_DELIMITER)
                     .unwrap_or(false);
 
-                if (is_eof || is_td) && current_td.is_some() {
+                if (is_eof || starts_new_tu) && !tu.is_empty() {
                     if !warned_existing
-                        && pending
+                        && tu
                             .iter()
                             .any(|o| is_hdr10plus_obu(o, cli_options.validate))
                     {
@@ -271,30 +266,19 @@ impl Injector {
                         }
                     };
 
-                    let td = current_td.take().unwrap();
-                    writer.write_all(&td.raw_bytes)?;
-                    writer.write_all(&encoded)?;
-                    for obu in pending.drain(..) {
-                        if !is_hdr10plus_obu(&obu, cli_options.validate) {
-                            writer.write_all(&obu.raw_bytes)?;
-                        }
-                    }
+                    writer.write_all(&Self::build_av1_output_frame(
+                        &tu,
+                        &encoded,
+                        cli_options.validate,
+                    ))?;
+                    tu.clear();
 
                     tu_index += 1;
                 }
 
                 match obu_opt {
                     None => break,
-                    Some(obu) => {
-                        if obu.obu_type == OBU_TEMPORAL_DELIMITER {
-                            current_td = Some(obu);
-                            pending.clear();
-                        } else if current_td.is_some() {
-                            pending.push(obu);
-                        } else {
-                            writer.write_all(&obu.raw_bytes)?;
-                        }
-                    }
+                    Some(obu) => tu.push(obu),
                 }
             }
 
@@ -311,20 +295,16 @@ impl Injector {
         Ok(())
     }
 
+    /// Build the output byte buffer for one temporal unit: inject the HDR10+
+    /// metadata OBU immediately before the first frame OBU and strip any
+    /// metadata that was already there.
     fn build_av1_output_frame(obus: &[Obu], encoded: &[u8], validate: bool) -> Vec<u8> {
+        let insert_at = metadata_insert_index(obus);
         let mut out = Vec::new();
-        let mut injected = false;
-
-        let insert_after_td = obus
-            .iter()
-            .position(|o| o.obu_type == OBU_TEMPORAL_DELIMITER)
-            .map(|i| i + 1)
-            .unwrap_or(0);
 
         for (i, obu) in obus.iter().enumerate() {
-            if !injected && i == insert_after_td {
+            if i == insert_at {
                 out.extend_from_slice(encoded);
-                injected = true;
             }
             if is_hdr10plus_obu(obu, validate) {
                 continue;
@@ -332,7 +312,8 @@ impl Injector {
             out.extend_from_slice(&obu.raw_bytes);
         }
 
-        if !injected {
+        // No frame OBU in this temporal unit — append at the end
+        if insert_at >= obus.len() {
             out.extend_from_slice(encoded);
         }
 
@@ -395,7 +376,6 @@ impl Injector {
         metadata_list: &[Hdr10PlusJsonMetadata],
         frame_buffer: &FrameBuffer,
         mismatched_length: bool,
-        last_metadata: &Option<NalBuffer>,
         validate: bool,
     ) -> Result<(usize, NalBuffer)> {
         let existing_frame = frames
@@ -405,24 +385,32 @@ impl Injector {
         // If we have a metadata buffered frame, write it
         // Otherwise, write the same data as previous
         let hdr10plus_nb = if let Some(frame) = existing_frame {
-            if let Some(ref mut meta) = metadata_list.get(frame.presentation_number as usize) {
-                let hdr10plus_data = hdr10plus::hevc::encode_hevc_from_json(meta, validate)?;
+            let meta = metadata_list
+                .get(frame.presentation_number as usize)
+                .or_else(|| mismatched_length.then(|| metadata_list.last()).flatten());
+
+            if let Some(meta) = meta {
+                let data = hdr10plus::hevc::encode_hevc_from_json(meta, validate)?;
 
                 Some(NalBuffer {
                     nal_type: NAL_SEI_PREFIX,
                     start_code: NALUStartCode::Length4,
-                    data: hdr10plus_data,
+                    data,
                 })
-            } else if mismatched_length {
-                last_metadata.clone()
             } else {
                 bail!(
                     "No metadata found for presentation frame {}",
                     frame.presentation_number
                 );
             }
-        } else if mismatched_length {
-            last_metadata.clone()
+        } else if mismatched_length && let Some(meta) = metadata_list.last() {
+            let data = hdr10plus::hevc::encode_hevc_from_json(meta, validate)?;
+
+            Some(NalBuffer {
+                nal_type: NAL_UNSPEC62,
+                start_code: NALUStartCode::Length4,
+                data,
+            })
         } else {
             None
         };
@@ -477,11 +465,9 @@ impl IoProcessor for Injector {
                         metadata_list,
                         &self.frame_buffer,
                         self.mismatched_length,
-                        &self.last_metadata_written,
                         self.options.validate,
                     )?;
 
-                    self.last_metadata_written = Some(hdr10plus_nb.clone());
                     self.frame_buffer.nals.insert(idx, hdr10plus_nb);
 
                     // Write NALUs for the frame
@@ -571,11 +557,9 @@ impl IoProcessor for Injector {
                     metadata_list,
                     &self.frame_buffer,
                     self.mismatched_length,
-                    &self.last_metadata_written,
                     self.options.validate,
                 )?;
 
-                self.last_metadata_written = Some(hdr10plus_nb.clone());
                 self.frame_buffer.nals.insert(idx, hdr10plus_nb);
 
                 // Write NALUs for the last frame

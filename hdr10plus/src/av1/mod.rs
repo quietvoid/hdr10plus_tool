@@ -11,6 +11,12 @@ const OBU_METADATA: u8 = 5;
 /// T.35 metadata type value for ITU-T T.35
 const METADATA_TYPE_ITUT_T35: u64 = 4;
 
+/// `trailing_bits()` for a byte aligned OBU: one `trailing_one_bit` followed by
+/// seven `trailing_zero_bit`s (AV1 spec 5.3.4). Required for every OBU that is
+/// not a tile group, tile list or frame; without it strict parsers such as
+/// FFmpeg's `cbs_av1` reject the unit.
+const OBU_TRAILING_BITS_BYTE: u8 = 0x80;
+
 /// Encodes HDR10+ metadata as a complete AV1 OBU_METADATA unit.
 ///
 /// The OBU contains:
@@ -18,6 +24,7 @@ const METADATA_TYPE_ITUT_T35: u64 = 4;
 /// - OBU size (LEB128)
 /// - metadata_type = 4 (METADATA_TYPE_ITUT_T35, LEB128)
 /// - ITU-T T.35 payload (country code + HDR10+ bitstream)
+/// - trailing_bits() (0x80)
 pub fn encode_hdr10plus_obu(metadata: &Hdr10PlusMetadata, validate: bool) -> Result<Vec<u8>> {
     let opts = Hdr10PlusMetadataEncOpts {
         validate,
@@ -31,6 +38,9 @@ pub fn encode_hdr10plus_obu(metadata: &Hdr10PlusMetadata, validate: bool) -> Res
     // OBU_METADATA payload: metadata_type (LEB128) + T.35 payload
     let mut obu_payload = encode_leb128(METADATA_TYPE_ITUT_T35);
     obu_payload.extend_from_slice(&t35_payload);
+
+    // trailing_bits() — required for every OBU that is not a tile group/list or frame
+    obu_payload.push(OBU_TRAILING_BITS_BYTE);
 
     // OBU header byte:
     //   bit 7:   forbidden = 0

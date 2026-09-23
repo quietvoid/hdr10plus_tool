@@ -69,14 +69,7 @@ impl Parser {
     }
 
     pub fn process_input(&mut self, format: &IoFormat) -> Result<()> {
-        let chunk_size = 100_000;
-
-        let processor_opts = HevcProcessorOpts {
-            parse_nals: true,
-            limit: self.parser_opts.limit,
-            ..Default::default()
-        };
-        let mut processor = HevcProcessor::new(format.clone(), processor_opts, chunk_size);
+        let mut processor = self.hevc_processor(format);
 
         let file_path = if let IoFormat::RawStdin = format {
             None
@@ -85,6 +78,38 @@ impl Parser {
         };
 
         processor.process_file(self, file_path)
+    }
+
+    /// Parse an already opened elementary stream instead of reopening the input.
+    ///
+    /// Needed when the codec had to be sniffed from the first bytes — for stdin
+    /// those bytes cannot be pushed back onto the stream, so the reader that
+    /// holds them has to be handed through. Matroska input is not supported
+    /// here; it needs the container processor and therefore a file path.
+    pub fn process_reader(
+        &mut self,
+        format: &IoFormat,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<()> {
+        if let IoFormat::Matroska = format {
+            bail!("Matroska input must be processed from a file path");
+        }
+
+        let mut processor = self.hevc_processor(format);
+
+        processor.process_io(reader, self)
+    }
+
+    fn hevc_processor(&self, format: &IoFormat) -> HevcProcessor {
+        let chunk_size = 100_000;
+
+        let processor_opts = HevcProcessorOpts {
+            parse_nals: true,
+            limit: self.parser_opts.limit,
+            ..Default::default()
+        };
+
+        HevcProcessor::new(format.clone(), processor_opts, chunk_size)
     }
 
     pub fn add_hdr10plus_sei(&mut self, nals: &[NALUnit], chunk: &[u8]) -> Result<()> {
