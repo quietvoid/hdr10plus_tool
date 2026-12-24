@@ -75,7 +75,7 @@ pub struct DistributionMaxRgb {
 #[derive(Debug, PartialEq, Clone, Default, Eq)]
 pub struct ActualMasteringDisplay {
     pub num_rows_mastering_display_actual_peak_luminance: u8,
-    pub num_cols_mastering_display_actual_peak_luminanc: u8,
+    pub num_cols_mastering_display_actual_peak_luminance: u8,
     pub mastering_display_actual_peak_luminance: Vec<Vec<u8>>,
 }
 
@@ -146,8 +146,8 @@ impl Hdr10PlusMetadata {
         }
 
         for _ in 0..meta.num_windows {
-            for i in 0..3 {
-                meta.maxscl[i] = reader.read::<17, u32>()?;
+            for v in meta.maxscl.iter_mut() {
+                *v = reader.read::<17, u32>()?;
             }
 
             meta.average_maxrgb = reader.read::<17, u32>()?;
@@ -495,9 +495,16 @@ impl ActualTargetedSystemDisplay {
         writer.write::<5, u8>(self.num_rows_targeted_system_display_actual_peak_luminance)?;
         writer.write::<5, u8>(self.num_cols_targeted_system_display_actual_peak_luminance)?;
 
-        for i in 0..self.num_rows_targeted_system_display_actual_peak_luminance as usize {
-            for j in 0..self.num_cols_targeted_system_display_actual_peak_luminance as usize {
-                writer.write::<4, u8>(self.targeted_system_display_actual_peak_luminance[i][j])?;
+        for row in self
+            .targeted_system_display_actual_peak_luminance
+            .iter()
+            .take(self.num_rows_targeted_system_display_actual_peak_luminance as usize)
+        {
+            for v in row
+                .iter()
+                .take(self.num_cols_targeted_system_display_actual_peak_luminance as usize)
+            {
+                writer.write::<4, u8>(*v)?;
             }
         }
 
@@ -509,17 +516,17 @@ impl ActualMasteringDisplay {
     fn parse(reader: &mut BsIoSliceReader) -> Result<ActualMasteringDisplay> {
         let mut amd = ActualMasteringDisplay {
             num_rows_mastering_display_actual_peak_luminance: reader.read::<5, u8>()?,
-            num_cols_mastering_display_actual_peak_luminanc: reader.read::<5, u8>()?,
+            num_cols_mastering_display_actual_peak_luminance: reader.read::<5, u8>()?,
             ..Default::default()
         };
 
         amd.mastering_display_actual_peak_luminance.resize(
             amd.num_rows_mastering_display_actual_peak_luminance as usize,
-            vec![0; amd.num_cols_mastering_display_actual_peak_luminanc as usize],
+            vec![0; amd.num_cols_mastering_display_actual_peak_luminance as usize],
         );
 
         for i in 0..amd.num_rows_mastering_display_actual_peak_luminance as usize {
-            for j in 0..amd.num_cols_mastering_display_actual_peak_luminanc as usize {
+            for j in 0..amd.num_cols_mastering_display_actual_peak_luminance as usize {
                 amd.mastering_display_actual_peak_luminance[i][j] = reader.read::<4, u8>()?;
             }
         }
@@ -529,11 +536,18 @@ impl ActualMasteringDisplay {
 
     fn encode(&self, writer: &mut BitstreamIoWriter) -> Result<()> {
         writer.write::<5, u8>(self.num_rows_mastering_display_actual_peak_luminance)?;
-        writer.write::<5, u8>(self.num_cols_mastering_display_actual_peak_luminanc)?;
+        writer.write::<5, u8>(self.num_cols_mastering_display_actual_peak_luminance)?;
 
-        for i in 0..self.num_rows_mastering_display_actual_peak_luminance as usize {
-            for j in 0..self.num_cols_mastering_display_actual_peak_luminanc as usize {
-                writer.write::<4, u8>(self.mastering_display_actual_peak_luminance[i][j])?;
+        for row in self
+            .mastering_display_actual_peak_luminance
+            .iter()
+            .take(self.num_rows_mastering_display_actual_peak_luminance as usize)
+        {
+            for v in row
+                .iter()
+                .take(self.num_cols_mastering_display_actual_peak_luminance as usize)
+            {
+                writer.write::<4, u8>(*v)?;
             }
         }
 
